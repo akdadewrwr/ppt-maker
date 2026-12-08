@@ -555,6 +555,88 @@ class WaitTests(unittest.TestCase):  # --wait: Codex's waiting loop
         self.assertIn("e1 intent", out.getvalue())
 
 
+class ListenerTests(unittest.TestCase):  # one deck, one listening session: the session that claimed it last
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.deck = self.tmp / "deck"
+        server.ensure_deck(self.deck)
+        server.append_jsonl(server.runtime(self.deck) / "inbox.jsonl", {"id": "e1", "type": "intent", "text": "改标题"})
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def tail(self, me, rounds=5, after=None):
+        n, lines = [0], []
+        def stop():
+            n[0] += 1
+            if n[0] == 2 and after:
+                after()
+            return n[0] > rounds
+        server.tail(self.deck, lines.append, stop=stop, interval=0.01, me=me)
+        return lines
+
+    def test_each_claim_is_new_and_the_last_one_owns_the_deck(self):
+        a, b = server.claim(self.deck), server.claim(self.deck)
+        self.assertNotEqual(a, b)
+        self.assertEqual(server.listener(self.deck), b)
+
+    def test_the_owner_hears_the_events(self):
+        me = server.claim(self.deck)
+        lines = self.tail(me)
+        self.assertTrue(any(l.startswith("e1 ") for l in lines))
+        self.assertFalse(any(server.TAKEN in l for l in lines))
+
+    def test_a_listener_that_lost_the_deck_hears_nothing_and_is_told_why(self):
+        old = server.claim(self.deck)
+        server.claim(self.deck)
+        lines = self.tail(old, rounds=1000)
+        self.assertEqual(lines, [server.TAKEN])
+
+    def test_a_listener_stops_once_another_session_claims_the_deck(self):
+        me = server.claim(self.deck)
+        lines = self.tail(me, rounds=1000, after=lambda: server.claim(self.deck))
+        self.assertEqual(lines[-1], server.TAKEN)
+        self.assertEqual(sum(server.TAKEN in l for l in lines), 1)
+
+    def test_a_listener_without_a_number_only_works_while_nobody_claimed(self):  # sessions started before claims existed
+        self.assertTrue(any(l.startswith("e1 ") for l in self.tail(None)))
+        server.claim(self.deck)
+        self.assertEqual(self.tail(None, rounds=1000), [server.TAKEN])
+
+    def test_wait_gives_way_too(self):
+        old = server.claim(self.deck)
+        server.claim(self.deck)
+        lines = []
+        got = server.wait_events(self.deck, lines.append, stop=lambda: False, interval=0.01, me=old)
+        self.assertEqual(got, "taken")
+        self.assertEqual(lines, [server.TAKEN])
+
+    def test_wait_stops_when_the_deck_is_claimed_while_waiting(self):
+        me = server.claim(self.deck)
+        server.reply(self.deck, "e1", ack=True)
+        threading.Timer(0.2, lambda: server.claim(self.deck)).start()
+        lines = []
+        got = server.wait_events(self.deck, lines.append, stop=lambda: False, interval=0.01, me=me)
+        self.assertEqual(got, "taken")
+        self.assertEqual(lines[-1], server.TAKEN)
+
+    def test_cli_claim_then_listen_with_the_number(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            server.main([str(self.deck), "--claim"])
+        me = server.listener(self.deck)
+        self.assertIn(me, out.getvalue())
+        server.claim(self.deck)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            server.main([str(self.deck), "--wait", "--as", me])
+        self.assertIn(server.TAKEN, out.getvalue())
+
+    def test_the_old_session_is_told_not_to_listen_again(self):
+        self.assertIn("不要", server.TAKEN)
+        self.assertIn("--claim", server.TAKEN)
+
+
 class AgentTests(ServerCase):  # which agent is listening, shown on the page and in history labels
     def state(self):
         return json.loads(self.req("GET", "/api/state?t=tok")[1])
@@ -631,6 +713,14 @@ class PromptTests(unittest.TestCase):  # one set of rules for every agent, an en
                 if not code.lstrip().startswith("//") and re.search(r"(['\"`])[^'\"`]*Claude[^'\"`]*\1", code):
                     fixed.append(f"{f.name}:{n}")
         self.assertEqual(fixed, [])
+
+    def test_every_entry_claims_the_deck_and_listens_with_its_number(self):
+        for rel in (".claude/commands/ppt.md", "claude/commands/ppt.md", "codex/skills/ppt/SKILL.md"):
+            text = self.read(rel)
+            self.assertIn("--claim", text, rel)
+            self.assertIn("--as", text, rel)
+        for rel in (".claude/commands/ppt.md", "codex/skills/ppt/SKILL.md"):
+            self.assertIn("已由另一个会话接管", self.read(rel), rel)
 
     def test_codex_acks_everything_it_is_shown(self):  # review: an event never acked makes every --wait return at once
         self.assertIn("每个输出的事件都要", self.read("codex/skills/ppt/SKILL.md"))

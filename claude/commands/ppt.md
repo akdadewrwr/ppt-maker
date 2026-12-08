@@ -12,5 +12,6 @@ ppt-maker 的程序装在 `{{PPT_HOME}}`（下称 PPT_HOME）。deck 属于当�
 3. 命令示例（`<cwd>` 换成 `pwd` 的结果）：
    - 启动服务：`python "{{PPT_HOME}}/ppt/server.py" --detach "<cwd>/decks/<名字>"`
    - 关闭服务：`python "{{PPT_HOME}}/ppt/server.py" --stop "<cwd>/decks/<名字>"`
-   - 监听：`python "{{PPT_HOME}}/ppt/server.py" --tail "<cwd>/decks/<名字>"`
+   - 领取监听编号：`python "{{PPT_HOME}}/ppt/server.py" --claim "<cwd>/decks/<名字>"`
+   - 监听：`python "{{PPT_HOME}}/ppt/server.py" --tail "<cwd>/decks/<名字>" --as <编号>`
    - 回执：`python "{{PPT_HOME}}/ppt/server.py" --reply "<cwd>/decks/<名字>" <id> "<说明>"`

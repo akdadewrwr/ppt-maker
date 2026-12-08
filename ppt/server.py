@@ -2,7 +2,8 @@
 """ppt-maker local server (stdlib only).
 
   python ppt/server.py <deck_dir> [--port 8765] [--no-open]    serve deck + editor layer
-  python ppt/server.py --tail <deck_dir>                        print pending/new events, one line each
+  python ppt/server.py --claim <deck_dir>                       become the deck's only listener, print its number
+  python ppt/server.py --tail <deck_dir> --as <number>          print pending/new events, one line each
   python ppt/server.py --reply <deck_dir> <event_id> [text] [--ack]
 """
 import argparse, base64, hashlib, http.client, json, mimetypes, os, re, secrets, shutil, signal, subprocess, sys, tempfile, threading, time, webbrowser
@@ -37,6 +38,7 @@ CODE_CHECK_SECS = 2  # how often a running server looks for an update of its own
 RESTART_GRACE = 30  # a server restarting on new code counts as running this long
 RECENT_DONE = 10
 STOPPED = "服务已停止：重新运行 --detach 启动，再把网址告诉用户"
+TAKEN = "这个 deck 已由另一个会话接管：本会话停止监听，不要重新挂上。用户要回到本会话继续时，先 --claim 领新编号再监听"
 ONLINE_SECS = 30
 WORKING_SECS = 600  # an acked event keeps the page "online" this long after the last heartbeat (a crashed session can't hold it forever)
 HISTORY_MAX = 200
@@ -263,8 +265,26 @@ def safe_summary(e):
         return f"{e.get('id')} {e.get('type')} (unreadable event, see .ppt/inbox.jsonl)"
 
 
-def tail(deck, emit, stop=lambda: False, interval=0.5, agent="Claude"):
-    """Emit every unfinished event, then follow the inbox. Heartbeat lets the page show 'Claude online'."""
+def claim(deck):
+    """Make the calling session the deck's only listener; returns its number for --tail/--wait --as."""
+    me = secrets.token_hex(3)
+    (runtime(deck) / "listener").write_text(me, encoding="utf-8")
+    return me
+
+
+def listener(deck):
+    """The number of the session that claimed the deck last, None if nobody has."""
+    try:
+        return (runtime(deck) / "listener").read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
+def tail(deck, emit, stop=lambda: False, interval=0.5, agent="Claude", me=None):
+    """Emit every unfinished event, then follow the inbox. Heartbeat lets the page show 'Claude online'.
+    Only the deck's listener (`me` == the last claim) hears anything; any other session is told to stop."""
+    if listener(deck) != me:
+        return emit(TAKEN)
     rt = runtime(deck)
     write_agent(deck, agent)
     inbox, hb = rt / "inbox.jsonl", rt / "heartbeat"
@@ -280,6 +300,8 @@ def tail(deck, emit, stop=lambda: False, interval=0.5, agent="Claude"):
         emit(STOPPED)
     seen, beat, checked = len(events), 0.0, time.time()
     while not stop():
+        if listener(deck) != me:
+            return emit(TAKEN)
         if time.time() - beat >= HEARTBEAT_SECS:
             hb.write_text(now_iso(), encoding="utf-8")
             beat = time.time()
@@ -312,9 +334,13 @@ def read_agent(deck):
     return name[0].strip()[:20] if name and name[0].strip() else "Claude"
 
 
-def wait_events(deck, emit, recent=False, idle=900, agent="Claude", stop=lambda: False, interval=0.5):
+def wait_events(deck, emit, recent=False, idle=900, agent="Claude", stop=lambda: False, interval=0.5, me=None):
     """Block until there is an event to handle (edits alone don't count), print it with the edits before it, return.
-    For agents that cannot be woken by a background watcher (Codex). Returns 'events' | 'idle' | 'stopped' (server gone)."""
+    For agents that cannot be woken by a background watcher (Codex).
+    Returns 'events' | 'idle' | 'stopped' (server gone) | 'taken' (another session claimed the deck)."""
+    if listener(deck) != me:
+        emit(TAKEN)
+        return "taken"
     rt = runtime(deck)
     inbox, hb, cur_file = rt / "inbox.jsonl", rt / "heartbeat", rt / "wait-cursor"
     write_agent(deck, agent)
@@ -336,6 +362,9 @@ def wait_events(deck, emit, recent=False, idle=900, agent="Claude", stop=lambda:
         cursor = len(events)
     seen, beat, checked, quiet, up = len(events), 0.0, 0.0, time.time(), None
     while not stop():
+        if listener(deck) != me:
+            emit(TAKEN)
+            return "taken"
         if time.time() - beat >= HEARTBEAT_SECS:
             hb.write_text(now_iso(), encoding="utf-8")
             beat = time.time()
@@ -1051,6 +1080,8 @@ def main(argv=None):
     ap.add_argument("--recent", action="store_true", help="with --wait: start of a session, also list recent and unfinished work")
     ap.add_argument("--idle", type=float, default=900, help="with --wait: stop after this many seconds without activity")
     ap.add_argument("--agent", default="Claude", help="with --wait/--tail: the agent's name shown on the page")
+    ap.add_argument("--claim", action="store_true", help="make this session the deck's only listener; prints its number")
+    ap.add_argument("--as", dest="me", help="with --tail/--wait: the number --claim gave this session")
     ap.add_argument("--reply", action="store_true", help="write a reply: <deck> <event_id> [text]")
     ap.add_argument("--ack", action="store_true", help="with --reply: mark the event as being processed")
     ap.add_argument("--kb-done", action="store_true", help="mark a kb item digested: <deck> <scope> <id> <title> <summary>")
@@ -1077,7 +1108,7 @@ def main(argv=None):
     if not a.deck:
         ap.error("deck is required")
     deck = Path(a.deck).resolve()
-    serving = not (a.tail or a.wait or a.reply or a.import_src or a.kb_add or a.kb_done or a.kb_fail or a.stop or a.export)
+    serving = not (a.claim or a.tail or a.wait or a.reply or a.import_src or a.kb_add or a.kb_done or a.kb_fail or a.stop or a.export)
     made = serving and ensure_deck(deck)  # only starting the server makes a deck; other commands need a real one
     if not (deck / "deck.html").is_file():
         ap.error(f"{deck / 'deck.html'} not found")
@@ -1125,11 +1156,13 @@ def main(argv=None):
         if not a.rest:
             ap.error("--reply needs an event id")
         return reply(deck, a.rest[0], " ".join(a.rest[1:]), a.ack)
+    if a.claim:
+        return print(f"监听编号 {claim(deck)}：之后的 --tail / --wait 都加上 --as 这个编号；之前在这个 deck 上监听的会话会收到“已由另一个会话接管”并停下")
     if a.wait:
-        wait_events(deck, lambda s: print(s, flush=True), a.recent, a.idle, a.agent)
+        wait_events(deck, lambda s: print(s, flush=True), a.recent, a.idle, a.agent, me=a.me)
         return
     if a.tail:
-        return tail(deck, lambda s: print(s, flush=True), agent=a.agent)
+        return tail(deck, lambda s: print(s, flush=True), agent=a.agent, me=a.me)
     if made:
         print(f"已从模板新建 {deck / 'deck.html'}", flush=True)
     if a.detach:
